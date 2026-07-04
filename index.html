@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>ตรวจสลิป — Slip Check (demo)</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: #000; color: #fff;
+    font-family: -apple-system, "Segoe UI", "Noto Sans Thai", system-ui, sans-serif; overscroll-behavior: none; }
+  #view { position: fixed; inset: 0; }
+  video, #canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  #canvas { display: none; }
+
+  /* scan frame */
+  #frame { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    width: 68vw; max-width: 320px; aspect-ratio: 1; border: 3px solid rgba(255,255,255,.85);
+    border-radius: 20px; box-shadow: 0 0 0 4000px rgba(0,0,0,.45); }
+  #hint { position: absolute; left: 0; right: 0; bottom: 20%; text-align: center;
+    font-size: 17px; text-shadow: 0 1px 4px #000; padding: 0 16px; }
+
+  /* top bar */
+  #bar { position: absolute; top: 0; left: 0; right: 0; padding: max(12px, env(safe-area-inset-top)) 14px 12px;
+    display: flex; align-items: center; gap: 10px; background: linear-gradient(#000a, #0000); }
+  #bar h1 { font-size: 16px; margin: 0; flex: 1; font-weight: 600; }
+  .btn { background: #ffffff22; border: 1px solid #ffffff44; color: #fff; font-size: 15px;
+    padding: 9px 13px; border-radius: 10px; cursor: pointer; white-space: nowrap; }
+  .btn:active { background: #ffffff44; }
+
+  /* setup banner */
+  #setupbar { position: absolute; top: 62px; left: 12px; right: 12px; display: none;
+    background: #2563eb; padding: 12px 14px; border-radius: 12px; font-size: 15px; text-align: center; }
+  body.setup #setupbar { display: block; }
+
+  /* result modal */
+  #modal { position: fixed; inset: 0; display: none; flex-direction: column;
+    align-items: center; justify-content: center; text-align: center; padding: 24px; z-index: 5; }
+  #modal.show { display: flex; }
+  #modal .icon { font-size: 92px; line-height: 1; }
+  #modal .th { font-size: 40px; font-weight: 800; margin: 14px 0 4px; }
+  #modal .en { font-size: 17px; opacity: .85; }
+  #modal .amt { font-size: 20px; margin-top: 14px; opacity: .9; }
+  #modal .tap { position: absolute; bottom: max(28px, env(safe-area-inset-bottom)); font-size: 15px; opacity: .7; }
+  #modal.correct { background: #059669f2; }
+  #modal.fake    { background: #dc2626f2; }
+  #modal.dup     { background: #d97706f2; }
+  #modal.saved   { background: #2563ebf2; }
+
+  /* camera-error / needs-setup overlay */
+  #msg { position: fixed; inset: 0; display: none; flex-direction: column; align-items: center;
+    justify-content: center; text-align: center; padding: 32px; background: #111; z-index: 6; gap: 14px; }
+  #msg.show { display: flex; }
+  #msg p { font-size: 16px; line-height: 1.5; opacity: .9; max-width: 340px; }
+</style>
+</head>
+<body>
+<div id="view">
+  <video id="video" playsinline muted></video>
+  <canvas id="canvas"></canvas>
+  <div id="frame"></div>
+  <div id="hint">เล็งกล้องไปที่ QR บนสลิป</div>
+
+  <div id="bar">
+    <h1>ตรวจสลิป · Slip Check</h1>
+    <button class="btn" id="resetBtn">🔄 เริ่มใหม่</button>
+    <button class="btn" id="setupBtn">⚙️</button>
+  </div>
+  <div id="setupbar">โหมดตั้งค่า — สแกน “สลิปจริง” หนึ่งครั้งเพื่อบันทึกเป็นตัวอย่าง</div>
+</div>
+
+<div id="modal" onclick="dismiss()">
+  <div class="icon"></div>
+  <div class="th"></div>
+  <div class="en"></div>
+  <div class="amt"></div>
+  <div class="tap">แตะเพื่อสแกนต่อ · tap to continue</div>
+</div>
+
+<div id="msg"></div>
+
+<script src="jsQR.js"></script>
+<script src="slip-logic.js"></script>
+<script>
+"use strict";
+const REAL_KEY = "slipcheck.realPayload";
+const seen = new Set();          // slips seen this session (in-memory, reset by 🔄)
+let scanning = true;             // paused while a result is on screen
+let setupMode = false;
+
+const video = document.getElementById("video");
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d", { willReadFrequently: true });
+const modal = document.getElementById("modal");
+const msg = document.getElementById("msg");
+
+function showMsg(html) { msg.innerHTML = html; msg.classList.add("show"); }
+function hideMsg() { msg.classList.remove("show"); }
+
+// ---- camera ----
+async function startCamera() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    return showMsg("<h2>กล้องใช้ไม่ได้</h2><p>เบราว์เซอร์นี้ไม่รองรับกล้อง หรือหน้านี้ไม่ได้เปิดผ่าน HTTPS.</p>");
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: "environment" } }, audio: false });
+    video.srcObject = stream;
+    await video.play();
+    hideMsg();
+    requestAnimationFrame(tick);
+  } catch (e) {
+    showMsg("<h2>เปิดกล้องไม่ได้</h2><p>กรุณาอนุญาตให้ใช้กล้อง แล้วรีเฟรชหน้านี้.<br><br>" +
+      "(ต้องเปิดผ่าน HTTPS หรือ localhost — camera needs HTTPS)</p>" +
+      "<p style='opacity:.6'>" + (e && e.name || e) + "</p>");
+  }
+}
+
+function tick() {
+  if (video.readyState === video.HAVE_ENOUGH_DATA && scanning) {
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const code = jsQR(img.data, img.width, img.height, { inversionAttempts: "dontInvert" });
+    if (code && code.data) onDecode(code.data.trim());
+  }
+  requestAnimationFrame(tick);
+}
+
+// ---- core demo logic ----
+function onDecode(payload) {
+  scanning = false;                         // freeze until dismissed
+
+  if (setupMode) {
+    localStorage.setItem(REAL_KEY, payload);
+    setupMode = false;
+    document.body.classList.remove("setup");
+    return show("saved", "💾", "บันทึกแล้ว", "Real slip registered", "");
+  }
+
+  const real = localStorage.getItem(REAL_KEY);
+  if (!real) {
+    scanning = true;
+    return showMsg("<h2>ยังไม่ได้ตั้งค่า</h2><p>แตะ ⚙️ แล้วสแกน “สลิปจริง” หนึ่งครั้งก่อนเริ่มสาธิต.<br><br>" +
+      "Tap ⚙️ and scan the REAL slip once before demoing.</p>");
+  }
+
+  switch (classifySlip(payload, real, seen)) {
+    case "fake":
+      return show("fake", "❌", "สลิปปลอม", "Fake — not found in bank system", "");
+    case "dup":
+      return show("dup", "⚠️", "สลิปซ้ำ", "Already used — duplicate", "สลิปนี้เคยสแกนแล้ว");
+    default:
+      seen.add(payload);
+      return show("correct", "✅", "ถูกต้อง", "Verified — payment confirmed", "");
+  }
+}
+
+function show(cls, icon, th, en, amt) {
+  modal.className = "show " + cls;
+  modal.querySelector(".icon").textContent = icon;
+  modal.querySelector(".th").textContent = th;
+  modal.querySelector(".en").textContent = en;
+  modal.querySelector(".amt").textContent = amt;
+}
+
+function dismiss() {
+  modal.className = "";
+  scanning = true;
+}
+
+// ---- controls ----
+document.getElementById("resetBtn").onclick = () => {   // 🔄 wipe session so the real slip verifies clean again
+  seen.clear();
+  dismiss();
+};
+document.getElementById("setupBtn").onclick = () => {   // ⚙️ register which slip is "real"
+  setupMode = true;
+  document.body.classList.add("setup");
+  dismiss();
+};
+
+startCamera();
+</script>
+</body>
+</html>
